@@ -156,7 +156,7 @@ pub fn paint_browser(mut g: terminal.Grid, tree: Tree, st: BrowserState, stats: 
         Modal.ConfirmDelete { target } => (" Delete '${human_sanitize_str(tree.name_of(target))}'?  [y] confirm  [n/Esc] cancel", fg_err),
         Modal.Help => (" Help — press any key to close", fg_pill),
         Modal.None => if st.status.len > 0u64 { (" ${st.status}", fg_amber) }
-            else { (" j/k move · Enter open · h/Bksp up · s/n/C/a sort · g bar · / filter · d del · r rescan · ? help · q/Esc quit", fg_muted) },
+            else { (" j/k move · Enter open · h/Bksp up · s/n/C/a sort · g bar · / filter · d del · r selected · R original · ? help · q/Esc quit", fg_muted) },
     }
     fill_row(mut g, fy, mk_style(ftr_fg, chrome_bg, terminal.ATTR_NONE))
     let _ = terminal.put_str_clipped(mut g, 0u64, fy, g.cols, footer, mk_style(ftr_fg, chrome_bg, terminal.ATTR_NONE))
@@ -180,8 +180,8 @@ priv fn paint_help_modal(mut g: terminal.Grid, bg: terminal.Color, fg: terminal.
         "j/k, Up/Down    move selection", "Enter/l/Right   open directory",
         "h/Bksp/Left     parent dir (climbs to /)", "s / A / n / C   sort size/app/name/count",
         "a / t           toggle apparent / dirs-1st", "g               cycle heat bar / percent",
-        "/               live substring filter", "d / r           delete (y/N) / rescan",
-        "? / q           toggle help / quit",
+        "/               live substring filter", "r / R           scan selected / original",
+        "d / ? / q       delete (y/N) / help / quit",
     ]
     for i in 0..9u64 { let _ = terminal.put_str_clipped(mut g, bx + 2u64, by + 1u64 + i, bw - 4u64, lines[i], body_s) }
 }
@@ -253,8 +253,8 @@ pub fn delete_node_safe(tree: Tree, target: NodeId) -> Result<(), str> needs { s
 }
 
 /// What stops the event loop: the scan it shows finishing (`ScanDone`, also "keep browsing"), a
-/// quit, the terminal going away, or a new scan to start (`Rescan`, `ClimbParent`).
-@derive(std.Eq, std.Show, Copy) pub enum UiStop { ScanDone, Quit, Closed, Rescan, ClimbParent }
+/// quit, the terminal going away, or a new scan to start (`Selected`, `Original`, `ClimbParent`).
+@derive(std.Eq, std.Show, Copy) pub enum UiStop { ScanDone, Quit, Closed, Selected { target: NodeId }, Original, ClimbParent }
 
 /// How long a quit waits for cancelled workers before abandoning a wedged one, so `q` to exit
 /// stays under 20 ms.
@@ -506,7 +506,8 @@ priv fn tui_pump<P: TuiPort + ?Discard>(
                 st.set_terminal(nc, nr)
                 st.refresh(tree); dirty = true; continue
             }
-            match st.on_event(tree, ev) {
+            let action = st.on_event(tree, ev)
+            match action {
                 UiAction.Quit => return (move p, UiStop.Quit),
                 UiAction.Delete { target } => {
                     if scanning { st.status = "delete waits for the scan to finish" }
@@ -522,9 +523,15 @@ priv fn tui_pump<P: TuiPort + ?Discard>(
                     }
                     dirty = true
                 },
-                UiAction.Rescan => {
-                    if !scanning { return (move p, UiStop.Rescan) }
-                    SlowProgress.cancel(prog); pending = UiStop.Rescan; st.status = "restarting the scan..."; dirty = true
+                UiAction.Rescan | UiAction.Original => {
+                    let stop: UiStop = UiStop.Original
+                    if action is UiAction.Rescan {
+                        let target: NodeId = st.cur_dir
+                        if st.selected_node() is .Some(id) { if tree.is_dir(id) { target = id } }
+                        stop = UiStop.Selected { target }
+                    }
+                    if !scanning { return (move p, stop) }
+                    SlowProgress.cancel(prog); pending = stop; st.status = "restarting the scan..."; dirty = true
                 },
                 UiAction.ClimbParent => {
                     if !scanning { return (move p, UiStop.ClimbParent) }
@@ -600,10 +607,9 @@ pub fn run_tui_with<P: TuiPort + ?Discard, H: OpenHook + ?Discard>(
     let plan: walk.FdPlan = walk.compute_fd_plan_reserved(scan_threads(opts), TUI_FD_RESERVE)
     let prog: SlowProgress = SlowProgress.new(plan.workers, std.perf.now_ns(), SLOW_SCAN_INTERVAL_NS, true)
     let cur_root: str = start_root.clone()
-    let root_raw: std.bytes.Bytes = start_raw.clone()
     let stats: ScanStats = tree_stats(tree)
     let first: bool = scan_first
-    let end: TuiEnd = loop (p: SessionPort<P> = move port0, next: UiStop = if scan_first { UiStop.Rescan } else { UiStop.ScanDone }) {
+    let end: TuiEnd = loop (p: SessionPort<P> = move port0, next: UiStop = if scan_first { UiStop.Original } else { UiStop.ScanDone }) {
         if next == UiStop.Quit || next == UiStop.Closed { break TuiEnd { code: SessionPort.close<P>(move p), tree } }
         if next == UiStop.ScanDone {
             let (p_next, stop) = tui_pump<P>(move p, mut ui, mut st, mut tree, stats, prog, cur_root, false)
@@ -618,9 +624,12 @@ pub fn run_tui_with<P: TuiPort + ?Discard, H: OpenHook + ?Discard>(
                 .Some(pair) => { let (pd, lf) = pair; label = pd; leaf = lf; raw.push_str(label) },
                 .None => continue(move p, UiStop.ScanDone),
             }
+        } else if next is UiStop.Selected { target } {
+            tree.push_path_into(target, mut raw)
+            label = normalize_abs_path(cwd, tree.path_of(target))
         } else {
-            label = cur_root.clone()
-            raw = root_raw.clone()
+            label = start_root.clone()
+            raw = start_raw.clone()
         }
         SlowProgress.restart(mut prog, std.perf.now_ns())
         let phase: PhaseEnd<SessionPort<P>> = tui_scan_phase<P, H>(move p, mut ui, mut st, mut tree, stats, raw.view_of(), label, opts, plan, prog, hook)
@@ -633,11 +642,23 @@ pub fn run_tui_with<P: TuiPort + ?Discard, H: OpenHook + ?Discard>(
                         continue(move back, UiStop.ScanDone)
                     }
                     if nsc.root_errno != 0 && first { break TuiEnd { code: SessionPort.close<P>(move back), tree: nt, root_errno: nsc.root_errno } }
-                    tree = nt
-                    stats = nsc.stats(tree)
-                    tree.root_path = label.clone()
-                    cur_root = label; root_raw = raw; first = false
-                    st.cur_dir = ROOT_ID; st.anchor = .None; st.cursor = 0u64; st.scroll = 0u64
+                    if next is UiStop.Selected { target } && target != ROOT_ID {
+                        if nsc.root_errno == std.os.ENOENT {
+                            forget_missing_dir(mut tree, target, mut st)
+                        } else if nsc.root_errno != 0 || !nt.is_dir(ROOT_ID) {
+                            st.status = "cannot rescan directory"
+                            continue(move back, UiStop.ScanDone)
+                        } else {
+                            tree = replace_subtree(tree, nt, target, mut st)
+                        }
+                        stats = tree_stats(tree)
+                    } else {
+                        tree = nt
+                        stats = nsc.stats(tree)
+                        tree.root_path = label.clone()
+                        cur_root = label; first = false
+                        st.cur_dir = ROOT_ID; st.anchor = .None; st.cursor = 0u64; st.scroll = 0u64
+                    }
                     // Clear delete confirmation whose NodeId belonged to the previous tree; keep
                     // Filter/Help (no NodeId) so scan completion never drops keys into commands.
                     match st.modal {
@@ -673,4 +694,102 @@ pub fn run_tui(
     let end: TuiEnd = run_tui_with<NoPort, NoOpenHook>(SessionPort<NoPort>.Host { host: move h, pre: init_byte }, mut st, move tree, cur_root, raw_root, cwd, opts, scan_first, NoOpenHook {})
     if end.root_errno != 0 { fail std.sys.io_of(end.root_errno, initial_root) }
     end.code.to_u8()
+}
+
+@derive(Copy)
+priv struct ScanSource { priv id: NodeId, priv fresh: bool }
+
+/// Copy live rows in breadth-first order. Rebuild inode credits across the
+/// subtree boundary and discard stale nodes from previous refreshes.
+priv fn replace_subtree(old: Tree, fresh: Tree, target: NodeId, mut st: BrowserState) -> Tree {
+    let out = Tree.new(old.root_path, old.name_of(ROOT_ID), old.devs[0], 0u64, 0u64, 0i64)
+    out.root_raw = old.root_raw.clone(); out.root_ino = old.root_ino
+    out.follow_root = old.follow_root; out.deref = old.deref; out.count_links = old.count_links
+    out.nodes[0].flags = old.nodes[0].flags
+    let queue: Vec<ScanSource> = [ScanSource { id: ROOT_ID, fresh: false }]
+    let sums: Vec<DirAccum> = []
+    let current = st.cur_dir
+    let selected = st.selected_node()
+    st.anchor = .None
+    let i = 0u64
+    while i < queue.len() {
+        let src = queue[i]
+        let parent = out.dirs[i].node
+        if !src.fresh {
+            if src.id == current { st.cur_dir = parent }
+            if selected is .Some(sel) { if sel == src.id { st.anchor = .Some(parent) } }
+        }
+        if src.fresh || src.id == target {
+            copy_scan_dir(fresh, if src.fresh { src.id } else { ROOT_ID }, true, i, mut out, mut queue, mut sums)
+        } else {
+            copy_scan_dir(old, src.id, false, i, mut out, mut queue, mut sums)
+        }
+        i += 1u64
+    }
+    out.rollup_bottom_up(mut sums)
+    out.finalize_hardlinks()
+    out
+}
+
+priv fn copy_scan_dir(src: Tree, id: NodeId, fresh: bool, i: u64, mut out: Tree, mut queue: Vec<ScanSource>, mut sums: Vec<DirAccum>) {
+    let parent = out.dirs[i].node
+    let original = src.nodes[id.raw.to_u64()]
+    let dm = src.dirs[original.aux.to_u64()]
+    let start = dm.child_start.to_u64()
+    dm.node = parent; dm.items = 0u64; dm.hl_stamp = 0u32
+    dm.dev_idx = out.intern_dev(src.devs[dm.dev_idx.to_u64()])
+    dm.child_start = out.children.len().to_u32()
+    out.nodes[parent.raw.to_u64()].flags = original.flags
+    if original.flags.has(FLAG_READ_ERR) { out.error_count += 1u64 }
+    let sum = DirAccum { dsize: dm.own_dsize, asize: dm.own_asize, items: 0u64 }
+    for j in start..(start + dm.child_len.to_u64()) {
+        let child = src.children[j]
+        if src.is_deleted(child) { continue }
+        let n = src.nodes[child.raw.to_u64()]
+        let next = NodeId { raw: out.nodes.len().to_u32() }
+        let off = n.name_off.raw.to_u64()
+        let (name, _) = out.names.push_bytes(src.names.bytes.view_of()[off..(off + n.name_len.to_u64())])
+        n.name_off = name; n.parent = parent
+        let included = n.flags.exclude() is ExcludeKind.None
+        if included { sum.items += 1u64 } else { out.excluded_count += 1u64 }
+        if src.is_dir(child) {
+            if included { out.dir_count += 1u64 }
+            n.aux = queue.len().to_u32(); n.dsize = 0u64; n.asize = 0u64
+            queue.push(ScanSource { id: child, fresh })
+            let sub = src.dirs[src.nodes[child.raw.to_u64()].aux.to_u64()]
+            sub.node = next; out.dirs.push(sub)
+        } else {
+            if n.flags.has(FLAG_READ_ERR) { out.error_count += 1u64 }
+            if included {
+                if n.flags.kind() is EntryKind.File { out.file_count += 1u64 }
+                if n.flags.kind() is EntryKind.Symlink { out.symlink_count += 1u64 }
+                if n.flags.has(FLAG_HARDLINK) {
+                    let rec = src.hl.recs[n.aux.to_u64()]
+                    let dev = out.intern_dev(src.devs[rec.dev_idx.to_u64()])
+                    let key = out.hl.get_or_insert(dev, rec.ino, rec.nlink, rec.dsize, rec.asize)
+                    n.aux = key.raw
+                    out.nodes.push(n)
+                    if credit_hardlink_batched(mut out, key, next, parent) {
+                        sum.dsize = add_sat(sum.dsize, rec.dsize); sum.asize = add_sat(sum.asize, rec.asize)
+                    }
+                    out.children.push(next); continue
+                }
+                sum.dsize = add_sat(sum.dsize, n.dsize); sum.asize = add_sat(sum.asize, n.asize)
+            }
+        }
+        out.nodes.push(n); out.children.push(next)
+    }
+    dm.child_len = out.children.len().to_u32() - dm.child_start
+    out.dirs[i] = dm; sums.push(sum)
+}
+
+priv fn forget_missing_dir(mut tree: Tree, target: NodeId, mut st: BrowserState) {
+    tree.tombstone_delete(target)
+    // The user can enter the directory while the scan runs.
+    while st.cur_dir != ROOT_ID && tree.is_deleted(st.cur_dir) {
+        st.cur_dir = tree.nodes[st.cur_dir.raw.to_u64()].parent
+        st.anchor = .None
+        st.cursor = 0u64
+    }
+    st.status = "directory no longer exists"
 }

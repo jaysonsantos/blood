@@ -269,7 +269,7 @@ test "Phase 2: Ctrl-C during a wedged root openat on -j 1 restores the terminal 
     }
 }
 
-test "Phase 2: unstalled scan joins cleanly, r rescans in the background keeping sort, q closes" {
+test "Phase 2: unstalled scan joins cleanly, R rescans in the background keeping sort, q closes" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root: str = fresh_dir("p2-rescan")?
         defer { let _ = try std.os.remove_all(root) }
@@ -280,7 +280,7 @@ test "Phase 2: unstalled scan joins cleanly, r rescans in the background keeping
         let t0: u64 = std.perf.now_ns()
         let keys: Vec<FakeKey> = [
             FakeKey { after: "zeta.bin", delay_ns: 0u64, bytes: "n" },
-            FakeKey { after: "name", delay_ns: 0u64, bytes: "r" },
+            FakeKey { after: "name", delay_ns: 0u64, bytes: "R" },
             FakeKey { after: "", delay_ns: 300_000_000u64, bytes: "q" },
         ]
         let end: TuiEnd = run_fake_session<NoOpenHook>(root, 4u64, t0, keys, "", log, mut st, NoOpenHook {})
@@ -675,7 +675,7 @@ test "run_tui_with consumes pre-finished scans, surfaces root_errno, and handles
         assert end_err.root_errno == std.os.ENOENT && end_err.code == FAKE_CLOSE_CODE && !end_err.abandoned
         assert seen_err.frames == 0u64
 
-        // Existing root + `r` rescan from inside a subdir: both scans finish before `tui_pump`
+        // Enter the directory, then refresh the original path with R before the pump
         // starts. Consuming the rescan's `ScanDone` resets `cur_dir` back to `ROOT_ID` and paints
         // `/a_sub` instead of staying stuck inside `a_sub` or looping `ScanDone`.
         let sub: str = join_host_path(root, "a_sub")
@@ -685,7 +685,7 @@ test "run_tui_with consumes pre-finished scans, surfaces root_errno, and handles
         let st_ok: BrowserState = tui_state()
         let keys: Vec<FakeKey> = [
             FakeKey { after: "/a_sub", delay_ns: 0u64, bytes: "\r" },
-            FakeKey { after: "inside.bin", delay_ns: 0u64, bytes: "r" },
+            FakeKey { after: "inside.bin", delay_ns: 0u64, bytes: "R" },
             FakeKey { after: "", delay_ns: 0u64, bytes: "q" },
         ]
         let end_ok: TuiEnd = run_fake_session<NoOpenHook>(root, 1u64, std.perf.now_ns(), keys, "", log_ok, mut st_ok, NoOpenHook {})
@@ -904,5 +904,49 @@ test "run_tui_with clears ConfirmDelete opened during r rescan before y hits reu
         assert st.modal is Modal.None
         assert find_child(end.tree, ROOT_ID, "keep.bin") == .Some(old_id)
         assert !end.tree.is_deleted(old_id) && path_exists(keep_path)
+    }
+}
+
+test "selected rescan keeps the parent and cached siblings" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = fresh_dir("selected-rescan")?
+        defer { let _ = try std.os.remove_all(root) }
+        let sub = join_host_path(root, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        let (old, sc) = scan_at(root, ScanOpts.default()); sc.scan_all(mut old)
+        let st = tui_state(); st.refresh(old)
+        let target = match st.selected_node() { .Some(id) => id, .None => ROOT_ID }
+        assert target != ROOT_ID
+        write_n(join_host_path(sub, "new"), 512u64)?
+        write_n(join_host_path(root, "outside"), 1024u64)?
+        let (fresh, sub_sc) = scan_at(sub, ScanOpts.default()); sub_sc.scan_all(mut fresh)
+        let updated = replace_subtree(old, fresh, target, mut st)
+        st.refresh(updated)
+        assert st.cur_dir == ROOT_ID && st.rows.len() == 1u64
+        assert updated.file_count == 1u64 && updated.items_of(ROOT_ID) == 2u64
+        assert updated.name_of(st.rows[0]) == "sub"
+        assert find_child(updated, st.rows[0], "new") is .Some(_)
+        assert updated.nodes[0].asize == updated.dirs[0].own_asize + fresh.nodes[0].asize
+    }
+}
+
+test "missing directory rescan removes cached descendants and keeps siblings" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = fresh_dir("missing-rescan")?
+        defer { let _ = try std.os.remove_all(root) }
+        let sub = join_host_path(root, "gone")
+        std.sys.Fs.make_dir_all(sub)?
+        write_n(join_host_path(sub, "child"), 512u64)?
+        write_n(join_host_path(root, "keep"), 128u64)?
+        let (tree, sc) = scan_at(root, ScanOpts.default()); sc.scan_all(mut tree)
+        let target = match find_child(tree, ROOT_ID, "gone") { .Some(id) => id, .None => ROOT_ID }
+        assert target != ROOT_ID
+        let st = tui_state(); st.cur_dir = target; st.refresh(tree)
+        forget_missing_dir(mut tree, target, mut st)
+        st.refresh(tree)
+        assert st.cur_dir == ROOT_ID && st.rows.len() == 1u64
+        assert tree.name_of(st.rows[0]) == "keep"
+        assert tree.file_count == 1u64 && tree.dir_count == 1u64 && tree.items_of(ROOT_ID) == 1u64
+        assert tree.nodes[0].asize == tree.dirs[0].own_asize + 128u64
     }
 }

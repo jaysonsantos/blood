@@ -3,7 +3,7 @@ namespace bdu
 
 @derive(std.Eq, std.Show, Copy) pub enum BarMode { BarAndPct, Bar, Pct, Off }
 @derive(std.Eq, std.Show, Copy) pub enum Modal { None, Filter, ConfirmDelete { target: NodeId }, Help }
-@derive(std.Eq, std.Show, Copy) pub enum UiAction { None, Quit, Delete { target: NodeId }, Rescan, ClimbParent }
+@derive(std.Eq, std.Show, Copy) pub enum UiAction { None, Quit, Delete { target: NodeId }, Rescan, Original, ClimbParent }
 pub struct BrowserState {
     cur_dir: NodeId, cursor: u64, scroll: u64,
     anchor: Option<NodeId>, pending_anchor_name: str, rows: Vec<NodeId>, has_parent_row: bool,
@@ -219,7 +219,7 @@ pub fn BrowserState.on_event(mut st: BrowserState, tree: Tree, ev: terminal.Even
     else if ev.types('t') { st.dirs_first = !st.dirs_first; st.refresh(tree) }
     else if ev.types('/') { st.modal = Modal.Filter }
     else if ev.types('?') { st.modal = Modal.Help }
-    else if ev.types('r') { if st.imported { st.status = "imported snapshot: rescan disabled" } else { return UiAction.Rescan } }
+    else if ev.types('r') || ev.types('R') { if st.imported { st.status = "imported snapshot: rescan disabled" } else if ev.types('R') { return UiAction.Original } else { return UiAction.Rescan } }
     else if ev.types('d') {
         if st.read_only { st.status = "read-only mode: delete disabled" }
         else if !st.can_confirm_delete() { st.status = "delete refused: the terminal is too small to show the confirmation (need ${CONFIRM_MIN_COLS}x${CONFIRM_MIN_ROWS})" }

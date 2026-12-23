@@ -135,5 +135,6 @@ A file operand names an inode directly, so `bdu f f` and `bdu a/x b/y` print the
 - `/` — live substring filter (`Enter` keep, `Esc` clear)
 - `d` — delete selected entry (`y` to confirm; disabled under `-r`, and refused when the
   terminal is too small to paint the confirmation, so `y` never confirms a prompt nobody saw)
-- `r` — rescan current tree
+- `r` — Rescan the selected directory in place. For a file or no selection, rescan the current directory.
+- `R` — Rescan the original path.
 - `?` / `q` / `Esc` — toggle help / quit
